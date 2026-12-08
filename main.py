@@ -2,6 +2,7 @@ import asyncio
 import hashlib
 import hmac
 import io
+import json
 import os
 import re
 import secrets
@@ -16,7 +17,7 @@ from bs4 import BeautifulSoup
 from dotenv import load_dotenv
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, status
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse, Response
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 from reportlab.lib.pagesizes import A4
 from reportlab.pdfgen import canvas
 
@@ -25,8 +26,8 @@ from rss_feed import fetch_dgms_updates
 
 load_dotenv()
 
-if not os.getenv("GEMINI_API_KEY"):
-    raise ValueError("❌ GEMINI_API_KEY environment variable is missing!")
+if not (os.getenv("GEMINI_API_KEYS", "").strip() or os.getenv("GEMINI_API_KEY", "").strip()):
+    raise ValueError("❌ Configure GEMINI_API_KEYS (comma-separated) or GEMINI_API_KEY.")
 
 # Only let one RAG/Gemini call run at a time from this process. Free-tier RPM
 # caps (5-15 depending on model) are easy to blow through with concurrent
@@ -41,7 +42,7 @@ PASSWORD_ITERATIONS = 310_000
 
 # Bump when the pipeline/prompt changes so stale answers from older
 # architectures sitting in rag_cache.db are never served.
-CACHE_VERSION = "case-v4"
+CACHE_VERSION = "structured-v6"
 
 # -------------------------------------------------------
 # FastAPI Setup
@@ -258,7 +259,21 @@ CREATE TABLE IF NOT EXISTS messages (
     session_id TEXT NOT NULL,
     role TEXT NOT NULL,
     content TEXT NOT NULL,
+    metadata TEXT,
     created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+)
+""")
+message_columns = {row[1] for row in conn.execute("PRAGMA table_info(messages)").fetchall()}
+if "metadata" not in message_columns:
+    conn.execute("ALTER TABLE messages ADD COLUMN metadata TEXT")
+conn.execute("""
+CREATE TABLE IF NOT EXISTS user_preferences (
+    user_id TEXT PRIMARY KEY,
+    role TEXT NOT NULL DEFAULT '',
+    organization TEXT NOT NULL DEFAULT '',
+    response_mode TEXT NOT NULL DEFAULT 'detailed',
+    updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+    FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE
 )
 """)
 conn.execute("CREATE INDEX IF NOT EXISTS idx_messages_session ON messages(session_id, id)")
@@ -297,11 +312,12 @@ def db_history(session_id: str, limit: int = MAX_HISTORY_MESSAGES):
     return [{"role": r, "content": c} for r, c in reversed(rows)]
 
 
-def db_add_exchange(session_id: str, user_text: str, assistant_text: str):
+def db_add_exchange(session_id: str, user_text: str, assistant_text: str, assistant_metadata=None):
     with conn:
         conn.execute("INSERT INTO messages (session_id, role, content) VALUES (?, 'user', ?)", (session_id, user_text))
-        conn.execute("INSERT INTO messages (session_id, role, content) VALUES (?, 'assistant', ?)",
-                     (session_id, assistant_text))
+        conn.execute("INSERT INTO messages (session_id, role, content, metadata) VALUES (?, 'assistant', ?, ?)",
+                     (session_id, assistant_text,
+                      json.dumps(assistant_metadata or {}, ensure_ascii=False)))
         conn.execute("UPDATE sessions SET updated_at = CURRENT_TIMESTAMP WHERE id = ?", (session_id,))
 
 
@@ -317,9 +333,39 @@ def db_list_sessions(user_id: str, limit: int = 100):
 
 def db_messages(session_id: str):
     rows = conn.execute(
-        "SELECT role, content, created_at FROM messages WHERE session_id = ? ORDER BY id", (session_id,)
+        "SELECT role, content, created_at, metadata FROM messages WHERE session_id = ? ORDER BY id", (session_id,)
     ).fetchall()
-    return [{"role": r, "content": c, "created_at": t} for r, c, t in rows]
+    messages = []
+    for role, content, created_at, metadata in rows:
+        try:
+            parsed_metadata = json.loads(metadata) if metadata else {}
+        except (TypeError, json.JSONDecodeError):
+            parsed_metadata = {}
+        messages.append({"role": role, "content": content, "created_at": created_at,
+                         "metadata": parsed_metadata})
+    return messages
+
+
+def db_get_preferences(user_id: str):
+    row = conn.execute(
+        "SELECT role, organization, response_mode FROM user_preferences WHERE user_id = ?",
+        (user_id,),
+    ).fetchone()
+    if not row:
+        return {"role": "", "organization": "", "response_mode": "detailed"}
+    return {"role": row[0], "organization": row[1], "response_mode": row[2]}
+
+
+def db_set_preferences(user_id: str, role: str, organization: str, response_mode: str):
+    with conn:
+        conn.execute(
+            """INSERT INTO user_preferences (user_id, role, organization, response_mode, updated_at)
+               VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP)
+               ON CONFLICT(user_id) DO UPDATE SET role=excluded.role,
+               organization=excluded.organization, response_mode=excluded.response_mode,
+               updated_at=CURRENT_TIMESTAMP""",
+            (user_id, role, organization, response_mode),
+        )
 
 
 def db_delete_session(session_id: str):
@@ -370,6 +416,40 @@ async def cached_ask(query: str, history=None) -> str:
             result = await asyncio.to_thread(agent.ask, query, history)
         return str(result).strip()
     return await _cached(_cache_key("qa", query), agent.ask, query)
+
+
+async def cached_answer(query: str, history=None, user_context=None, response_mode: str = "detailed"):
+    """Structured answer cache. Conversation-dependent turns always bypass shared caching."""
+    user_context = user_context or {}
+    if history:
+        async with GEMINI_SEMAPHORE:
+            return await asyncio.to_thread(
+                agent.answer, query, history, user_context, response_mode
+            )
+
+    cache_input = json.dumps(
+        {"query": query, "context": user_context, "mode": response_mode},
+        sort_keys=True,
+        ensure_ascii=False,
+    )
+    key = _cache_key("structured-qa", cache_input)
+    encoded = get_from_l1(key) or get_from_l2(key)
+    if encoded:
+        if not get_from_l1(key):
+            set_to_l1(key, encoded)
+        try:
+            return json.loads(encoded)
+        except json.JSONDecodeError:
+            pass
+
+    async with GEMINI_SEMAPHORE:
+        result = await asyncio.to_thread(
+            agent.answer, query, history, user_context, response_mode
+        )
+    encoded = json.dumps(result, ensure_ascii=False)
+    set_to_l1(key, encoded)
+    set_to_l2(key, encoded)
+    return result
 
 
 async def cached_task(task_prompt: str, retrieval_query: str) -> str:
@@ -425,6 +505,23 @@ async def logout(token: str = Depends(_bearer_token)):
     return {"ok": True}
 
 
+@app.get("/profile")
+async def get_profile(user: dict = Depends(current_user)):
+    return {"preferences": db_get_preferences(user["id"])}
+
+
+@app.patch("/profile")
+async def update_profile(request: Request, user: dict = Depends(current_user)):
+    data = await request.json()
+    role = re.sub(r"\s+", " ", str(data.get("role") or "")).strip()[:80]
+    organization = re.sub(r"\s+", " ", str(data.get("organization") or "")).strip()[:120]
+    response_mode = str(data.get("response_mode") or "detailed").strip().lower()
+    if response_mode not in agent.RESPONSE_MODES:
+        raise HTTPException(status_code=422, detail="Invalid response mode.")
+    db_set_preferences(user["id"], role, organization, response_mode)
+    return {"preferences": db_get_preferences(user["id"])}
+
+
 @app.get("/")
 async def root():
     return {"message": "🦺 Digital Mine Safety Officer API is running!"}
@@ -432,7 +529,8 @@ async def root():
 
 @app.post("/query")
 async def query_agent(request: Request, user: dict = Depends(current_user)):
-    """Body: {"query": str, "session_id": str (optional)}.
+    """Structured non-streaming endpoint.
+    Body: {"query": str, "session_id": str (optional), "response_mode": str (optional)}.
     Without a session_id a new chat is created and its id is returned - send it back on the next
     message so the assistant remembers the conversation."""
     data = await request.json()
@@ -440,18 +538,27 @@ async def query_agent(request: Request, user: dict = Depends(current_user)):
     user_id = user["id"]
     session_id = data.get("session_id")
     if not query:
-        return {"response": "⚠️ Query is empty.", "session_id": session_id}
+        return {"status": "answer", "answer": "Query is empty.", "response": "Query is empty.",
+                "sources": [], "suggested_followups": [], "limitations": [],
+                "session_id": session_id}
 
     session = db_get_session(session_id, user_id)       # unknown / foreign id -> start a fresh chat
     history = db_history(session["id"]) if session else []
+    preferences = db_get_preferences(user_id)
+    response_mode = str(data.get("response_mode") or preferences["response_mode"]).lower()
+    if response_mode not in agent.RESPONSE_MODES:
+        response_mode = preferences["response_mode"]
+    user_context = {"role": preferences["role"], "organization": preferences["organization"]}
 
     try:
-        response = await cached_ask(query, history)
+        result = await cached_answer(query, history, user_context, response_mode)
     except Exception as e:
         print(f"❌ /query failed: {type(e).__name__}: {e}")
         return JSONResponse(
             status_code=503,
-            content={"response": "⚠️ The assistant is temporarily unavailable "
+            content={"answer": "The assistant is temporarily unavailable "
+                               "(API rate limit or error). Please try again in a moment.",
+                     "response": "The assistant is temporarily unavailable "
                                  "(API rate limit or error). Please try again in a moment.",
                      "session_id": session["id"] if session else None},
         )
@@ -460,8 +567,83 @@ async def query_agent(request: Request, user: dict = Depends(current_user)):
     sid = session["id"] if session else db_create_session(user_id, _make_title(query))
     if session and session["title"] == "New chat":
         db_rename_session(sid, query)
-    db_add_exchange(sid, query, response)
-    return {"response": response, "session_id": sid}
+    metadata = {key: value for key, value in result.items() if key not in {"answer", "response"}}
+    db_add_exchange(sid, query, result["answer"], metadata)
+    return {**result, "session_id": sid}
+
+
+def _sse(event: str, payload) -> str:
+    return f"event: {event}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
+
+
+def _next_stream_item(iterator):
+    try:
+        return False, next(iterator)
+    except StopIteration:
+        return True, None
+
+
+@app.post("/query/stream")
+async def stream_query_agent(request: Request, user: dict = Depends(current_user)):
+    """Server-Sent Events: stage, metadata, delta, done or error."""
+    data = await request.json()
+    query = str(data.get("query") or "").strip()
+    if not query:
+        raise HTTPException(status_code=422, detail="Query is empty.")
+
+    user_id = user["id"]
+    session = db_get_session(data.get("session_id"), user_id)
+    history = db_history(session["id"]) if session else []
+    preferences = db_get_preferences(user_id)
+    response_mode = str(data.get("response_mode") or preferences["response_mode"]).lower()
+    if response_mode not in agent.RESPONSE_MODES:
+        response_mode = preferences["response_mode"]
+    user_context = {"role": preferences["role"], "organization": preferences["organization"]}
+
+    async def events():
+        try:
+            yield _sse("stage", {"message": "Understanding your question"})
+            async with GEMINI_SEMAPHORE:
+                prepared = await asyncio.to_thread(
+                    agent.prepare_answer, query, history, user_context, response_mode
+                )
+                preview = agent.finalize_answer(prepared)
+                yield _sse("stage", {
+                    "message": "Clarification needed" if prepared.status == "clarification"
+                    else f"Analysing {len(prepared.hits)} SANKET evidence items"
+                })
+                yield _sse("metadata", {
+                    key: value for key, value in preview.items()
+                    if key not in {"answer", "response"}
+                })
+
+                parts = []
+                iterator = agent.stream_prepared_answer(prepared)
+                while True:
+                    done, chunk = await asyncio.to_thread(_next_stream_item, iterator)
+                    if done:
+                        break
+                    parts.append(chunk)
+                    yield _sse("delta", {"text": chunk})
+                result = agent.finalize_answer(prepared, "".join(parts))
+
+            sid = session["id"] if session else db_create_session(user_id, _make_title(query))
+            if session and session["title"] == "New chat":
+                db_rename_session(sid, query)
+            metadata = {key: value for key, value in result.items()
+                        if key not in {"answer", "response"}}
+            db_add_exchange(sid, query, result["answer"], metadata)
+            yield _sse("done", {**result, "session_id": sid})
+        except Exception as e:
+            print(f"❌ /query/stream failed: {type(e).__name__}: {e}")
+            yield _sse("error", {
+                "message": "The assistant is temporarily unavailable. Please try again in a moment."
+            })
+
+    return StreamingResponse(
+        events(), media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
 
 
 # -------------------------------------------------------

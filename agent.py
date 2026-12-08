@@ -18,6 +18,7 @@ import random
 import re
 import threading
 import time
+from collections import Counter
 from dataclasses import dataclass
 from typing import Any
 
@@ -72,11 +73,15 @@ FALLBACK_MODEL = os.getenv("GEMINI_FALLBACK_MODEL", "gemini-3.1-flash-lite")
 MAX_RETRIES = 5
 BASE_DELAY = 2.0       # seconds: 2, 4, 8, 16 (+ jitter)
 MAX_DELAY = 30.0
-RETRYABLE_CODES = {429, 500, 503, 504}
+KEY_ROTATE_CODES = {401, 403, 429}  # invalid/forbidden/exhausted key: try the next configured key
+TRANSIENT_CODES = {500, 503, 504}   # temporary provider failure: retry the same key with backoff
+RETRYABLE_CODES = KEY_ROTATE_CODES | TRANSIENT_CODES
+FALLBACK_MODEL_CODES = {404, 429, 500, 503, 504}
 
-QA_MAX_TOKENS = 1536
-LIST_MAX_TOKENS = 3500
+QA_MAX_TOKENS = 3000
+LIST_MAX_TOKENS = 5000
 TASK_MAX_TOKENS = 2048
+ANALYTICAL_K = 18       # evidence supplied for role-aware, multi-part answers
 
 NO_ANSWER = "I don't know based on the provided report."
 
@@ -194,17 +199,56 @@ def load_resources() -> _Resources:
     return _resources
 
 
-_client = None
+_clients = None
+_client_index = 0
+_client_lock = threading.Lock()
+
+
+def _configured_api_keys():
+    """Read a sequence of Gemini keys while retaining single-key compatibility."""
+    values = []
+    multi = os.getenv("GEMINI_API_KEYS", "")
+    for key in re.split(r"[,;\n]+", multi):
+        key = key.strip()
+        if key and key not in values:
+            values.append(key)
+    single = os.getenv("GEMINI_API_KEY", "").strip()
+    if single and single not in values:
+        values.append(single)
+    if not values:
+        raise ValueError("❌ Configure GEMINI_API_KEYS (comma-separated) or GEMINI_API_KEY.")
+    return values
+
+
+def _ensure_clients():
+    global _clients
+    if _clients is None:
+        with _client_lock:
+            if _clients is None:
+                keys = _configured_api_keys()
+                _clients = [genai.Client(api_key=key) for key in keys]
+                print(f"✅ Gemini key pool ready ({len(_clients)} key(s)).")
+    return _clients
 
 
 def _get_client():
-    global _client
-    if _client is None:
-        key = os.getenv("GEMINI_API_KEY")
-        if not key:
-            raise ValueError("❌ GEMINI_API_KEY environment variable is missing!")
-        _client = genai.Client(api_key=key)
-    return _client
+    clients = _ensure_clients()
+    with _client_lock:
+        return clients[_client_index]
+
+
+def _rotate_client(error_code=None):
+    """Move to the next key without ever printing secret material."""
+    global _client_index
+    clients = _ensure_clients()
+    if len(clients) <= 1:
+        return False
+    with _client_lock:
+        previous = _client_index
+        _client_index = (_client_index + 1) % len(clients)
+        current = _client_index
+    print(f"🔄 Gemini key {previous + 1} unavailable ({error_code}); trying key {current + 1}.")
+    return True
 
 
 # =========================
@@ -228,6 +272,9 @@ TOPICS = {
               "water inundation drowned irruption flood"),
     "blasting": (r"blasting|shot[- ]?fir\w*|drilling",
                  "blasting shotfirer shots drilling explosive"),
+    "slope_dump": (r"dump\s+slope|slope\s+fail\w*|high\s*wall|highwall|overburden\s+dump|\bOB\s+dump|"
+                   r"dump\s+fail\w*|slope\s+stabil\w*",
+                   "dump slope slope failure highwall high wall overburden dump OB dump bench stability"),
 }
 TOPIC_RES = {k: re.compile(v[0], re.I) for k, v in TOPICS.items()}
 EXTRA_EXPANSIONS = [
@@ -248,6 +295,157 @@ LIST_RE = re.compile(r"\b(some|few|several|list|all|every|examples?|cases|incide
 STAT_RE = re.compile(r"how many|number of|\bcount\b|\btotal\b|trend|percent\w*|statistic\w*|per year|"
                      r"year[- ]wise|compare|comparison|increase|decrease|highest|lowest|maximum|minimum", re.I)
 YEAR_RE = re.compile(r"\b(20(?:1[6-9]|2[0-2]))\b")
+
+
+# Common Coal India/subsidiary abbreviations are expanded before retrieval. The expansion is
+# not new accident knowledge; it only connects the wording users normally type to the owner
+# names already present in the SANKET index.
+ORG_ALIASES = {
+    "ecl": "Eastern Coalfields Ltd.",
+    "bccl": "Bharat Coking Coal Ltd.",
+    "ccl": "Central Coalfields Ltd.",
+    "ncl": "Northern Coalfields Ltd.",
+    "wcl": "Western Coalfields Ltd.",
+    "secl": "South Eastern Coalfields Ltd.",
+    "mcl": "Mahanadi Coalfields Ltd.",
+    "sccl": "Singareni Collieries Company Ltd.",
+}
+ORG_ALIASES = {k.lower(): v for k, v in ORG_ALIASES.items()}
+
+ROLE_PATTERNS = [
+    (re.compile(r"\b(?:chairman(?:[- ]cum[- ]managing)?\s+director|cmd)\b", re.I), "CMD / Chairman-cum-Managing Director"),
+    (re.compile(r"\b(?:director|executive director)\b", re.I), "Director"),
+    (re.compile(r"\b(?:assistant|asst\.?|assitant|assiatant)\s+manager\b", re.I), "Assistant Manager"),
+    (re.compile(r"\b(?:general manager|gm)\b", re.I), "General Manager"),
+    (re.compile(r"\bmanager\b", re.I), "Manager"),
+    (re.compile(r"\b(?:foreman|supervisor|overman|mining sirdar|sirdar)\b", re.I), "Field Supervisor / Foreman"),
+    (re.compile(r"\b(?:engineer|safety officer)\b", re.I), "Engineer / Safety Officer"),
+    (re.compile(r"\b(?:aspirant|student|trainee|candidate|job seeker)\b", re.I), "Student / Mining Aspirant"),
+    (re.compile(r"\b(?:worker|employee|operator)\b", re.I), "Mine Employee / Operator"),
+]
+
+RECOMMEND_RE = re.compile(
+    r"recommend|suggest|what (?:should|can|could) (?:i|we)|what steps?|steps? (?:i|we|should|to|from)|action plan|priority|"
+    r"precaution|prevent|improv|mitigat|avoid", re.I)
+EXPLAIN_RE = re.compile(r"explain|understand|why|how|details?|tell me|describe|lesson", re.I)
+COMPARE_RE = re.compile(r"compare|versus|\bvs\b|difference|better|best|safer|safest|rank|fewest|least|most", re.I)
+VAGUE_ACCIDENT_RE = re.compile(
+    r"^(?:tell me about|explain|show me|what about)?\s*(?:mine\s+)?(?:accidents?|incidents?|safety)\s*[?.!]*$",
+    re.I,
+)
+RESPONSE_MODES = {"simple", "detailed", "executive", "comparison"}
+
+
+@dataclass
+class QuestionPlan:
+    """Deterministic understanding of the user's information need.
+
+    Gemini still performs the nuanced reasoning, but this plan makes retrieval role-, entity-
+    and intent-aware without spending a second LLM request before every answer.
+    """
+    role: str
+    organization: str
+    organizations: list
+    topics: list
+    years: list
+    intents: list
+    is_list: bool
+    search_query: str
+    evidence_queries: list
+    original_query: str
+    response_mode: str = "detailed"
+    needs_clarification: bool = False
+    clarification_question: str = ""
+
+
+def _detect_role(query: str, default_role: str = "") -> str:
+    for rx, role in ROLE_PATTERNS:
+        if rx.search(query):
+            return role
+    return default_role.strip() or "General mining professional / user"
+
+
+def _detect_organizations(query: str, default_organization: str = "") -> list:
+    q_low = query.lower()
+    found = []
+    for alias, full_name in ORG_ALIASES.items():
+        if re.search(rf"\b{re.escape(alias)}\b", q_low):
+            if full_name not in found:
+                found.append(full_name)
+    for full_name in ORG_ALIASES.values():
+        if full_name.lower() in q_low:
+            if full_name not in found:
+                found.append(full_name)
+    if found:
+        return found
+    default_organization = default_organization.strip()
+    if not default_organization:
+        return []
+    resolved = ORG_ALIASES.get(default_organization.lower(), default_organization)
+    return [resolved]
+
+
+def analyse_question(query: str, user_context=None, response_mode: str = "detailed") -> QuestionPlan:
+    """Understand audience and task, then create focused evidence searches."""
+    user_context = user_context or {}
+    topics, expanded, is_list = analyse_query(query)
+    role = _detect_role(query, str(user_context.get("role") or ""))
+    organizations = _detect_organizations(query, str(user_context.get("organization") or ""))
+    organization = organizations[0] if organizations else ""
+    years = sorted({int(y) for y in YEAR_RE.findall(query)})
+    response_mode = response_mode if response_mode in RESPONSE_MODES else "detailed"
+
+    intents = []
+    if LIST_RE.search(query):
+        intents.append("incident list")
+    if STAT_RE.search(query):
+        intents.append("statistics or trend analysis")
+    if COMPARE_RE.search(query) or RANK_RE.search(query):
+        intents.append("comparison or ranking")
+    if RECOMMEND_RE.search(query):
+        intents.append("source-grounded recommendations")
+    if EXPLAIN_RE.search(query) or not intents:
+        intents.append("detailed explanation")
+
+    # Add the full owner name so ECL/BCCL/etc. can match the PDF text and metadata.
+    search_query = expanded
+    for owner_name in organizations:
+        if owner_name.lower() not in search_query.lower():
+            search_query = f"{search_query} {owner_name}"
+
+    evidence_queries = [search_query]
+    if "source-grounded recommendations" in intents:
+        evidence_queries.append(
+            f"{search_query} precautions that could have prevented it safety measures management findings"
+        )
+    if any(i in intents for i in ("statistics or trend analysis", "comparison or ranking")):
+        evidence_queries.append(
+            f"{search_query} statistics trend summary fatal accident cases mine owner company state year"
+        )
+    elif "incident list" in intents:
+        evidence_queries.append(f"{search_query} accident cases what happened cause persons killed injuries")
+
+    # Keep at most three distinct retrievals; this is intentionally deterministic and quota-free.
+    unique = []
+    for item in evidence_queries:
+        item = re.sub(r"\s+", " ", item).strip()
+        if item and item not in unique:
+            unique.append(item)
+    needs_clarification = bool(VAGUE_ACCIDENT_RE.match(query.strip())) and not (
+        topics or organization or years
+    )
+    clarification_question = ""
+    if needs_clarification:
+        clarification_question = (
+            "I can analyse this properly, but I need a little more direction. "
+            "Do you want all accident cases in SANKET, or should I focus on a company, mine, "
+            "state, year, hazard, cause or type of precaution?"
+        )
+
+    return QuestionPlan(
+        role, organization, organizations, topics, years, intents, is_list, search_query, unique[:3], query,
+        response_mode, needs_clarification, clarification_question
+    )
 
 
 def analyse_query(query: str):
@@ -343,51 +541,167 @@ def retrieve(query: str, final_k: int = FINAL_K, is_list: bool = None):
     return hits
 
 
+def _case_matches_plan(r, index: int, plan: QuestionPlan) -> bool:
+    """Exact metadata/topic filter used alongside probabilistic retrieval."""
+    if r.kinds[index] != "case":
+        return False
+    meta = r.meta[index] or {}
+    text = r.texts[index]
+    allowed_owners = {name.lower() for name in plan.organizations}
+    if allowed_owners and meta.get("owner", "").strip().lower() not in allowed_owners:
+        return False
+    if plan.years and meta.get("year") not in plan.years:
+        return False
+    if plan.topics:
+        tags = set(r.tags[index] or [])
+        if not any(topic in tags or TOPIC_RES[topic].search(text) for topic in plan.topics):
+            return False
+    return True
+
+
+def _matching_case_indices(r, plan: QuestionPlan):
+    """Return unique matching accident records; a few legacy cases have duplicate chunks."""
+    # Do not interpret an unfiltered broad request as a request to inject all 338 cases.
+    if not (plan.organizations or plan.years or plan.topics):
+        return []
+    found, seen = [], set()
+    for i in range(len(r.texts)):
+        if not _case_matches_plan(r, i, plan):
+            continue
+        case_id = (r.meta[i] or {}).get("case_id") or f"chunk-{i}"
+        if case_id in seen:
+            continue
+        seen.add(case_id)
+        found.append(i)
+    return found
+
+
+def _exact_case_hits(plan: QuestionPlan, limit: int = 12):
+    """Guarantee that explicit company/year/hazard filters are represented in evidence."""
+    r = load_resources()
+    indices = _matching_case_indices(r, plan)
+    if not indices:
+        return []
+    lexical = r.bm25.get_scores(tokenize(plan.search_query))
+    indices.sort(key=lambda i: float(lexical[i]), reverse=True)
+    return [(r.texts[i], r.sources[i], 20.0 + float(lexical[i])) for i in indices[:limit]]
+
+
+def _computed_case_analysis(plan: QuestionPlan):
+    """Create deterministic statistics from structured SANKET case metadata.
+
+    The text is supplied as an explicitly labelled computed excerpt, so Gemini can explain
+    counts without trying to count arbitrary prose snippets itself.
+    """
+    r = load_resources()
+    indices = _matching_case_indices(r, plan)
+    if not indices:
+        return []
+    records = [r.meta[i] or {} for i in indices]
+    by_year = Counter(m.get("year") for m in records if m.get("year"))
+    by_mine = Counter(m.get("mine") for m in records if m.get("mine"))
+    by_owner = Counter(m.get("owner") for m in records if m.get("owner"))
+    by_state = Counter(m.get("state") for m in records if m.get("state"))
+
+    def line(label, counter, limit=15):
+        values = sorted(counter.items(), key=lambda item: (-item[1], str(item[0])))[:limit]
+        return f"{label}: " + ("; ".join(f"{name}: {count}" for name, count in values) or "not available")
+
+    filters = []
+    if plan.organizations:
+        filters.append("owners=" + ", ".join(plan.organizations))
+    if plan.years:
+        filters.append("years=" + ", ".join(map(str, plan.years)))
+    if plan.topics:
+        filters.append("topics=" + ", ".join(plan.topics))
+    text = "\n".join([
+        "COMPUTED ANALYSIS OF STRUCTURED SANKET ACCIDENT-CASE RECORDS",
+        "Applied filters: " + ("; ".join(filters) or "none"),
+        f"Matching unique fatal-accident case records: {len(indices)}",
+        line("Cases by year", by_year),
+        line("Cases by mine", by_mine),
+        line("Cases by owner company", by_owner),
+        line("Cases by state", by_state),
+        "Interpretation limit: these are case counts in the indexed SANKET report, not an overall "
+        "safety rating and not adjusted for workforce size, production, exposure hours, near misses, "
+        "or incidents absent from the report.",
+    ])
+    source = "SANKET knowledge base - computed analysis of indexed accident cases"
+    return [(text, source, 30.0)]
+
+
+def research_evidence(plan: QuestionPlan):
+    """Multi-query research with exact matching, deterministic analytics and deduplication."""
+    merged = {}
+    for evidence_query in plan.evidence_queries:
+        for text, source, score in retrieve(evidence_query, final_k=10, is_list=True):
+            previous = merged.get(source)
+            if previous is None or score > previous[2]:
+                merged[source] = (text, source, score)
+    for hit in _exact_case_hits(plan):
+        previous = merged.get(hit[1])
+        if previous is None or hit[2] > previous[2]:
+            merged[hit[1]] = hit
+    for hit in _computed_case_analysis(plan):
+        merged[hit[1]] = hit
+
+    # Computed and exact-filter evidence sorts first; semantic evidence fills the remaining slots.
+    return sorted(merged.values(), key=lambda hit: hit[2], reverse=True)[:ANALYTICAL_K]
+
+
 # =========================
 # Prompts
 # =========================
-QA_TEMPLATE = """You are a precise analyst answering questions about the DGMS SANKET report \
-"Key Evaluation of Trends in Coal Mine Accidents" (India, 2013-2022).
+QA_TEMPLATE = """You are Minebot, a capable conversational mining-safety analyst. Answer with the same \
+clarity, depth and helpfulness as a high-quality general-purpose assistant, but treat the supplied SANKET \
+knowledge-base evidence as the ONLY allowed source of mining-accident facts, figures, cases, trends, causes \
+and safety actions.
 
-HOW THE REPORT IS ORGANISED (so you read the excerpts correctly)
-- "ACCIDENT CASE" excerpts are DGMS fatal-accident write-ups (2016-2022). Each has: date, mine, owner, \
-district, state, persons killed, a CAUSE category, "WHAT HAPPENED / CAUSE" (the narrative, which also \
-describes injuries - including burn injuries and other persons hurt) and "PRECAUTIONS THAT COULD HAVE \
-PREVENTED IT" (DGMS's "Had... this accident could have been averted" findings: the lapses, and the \
-regulations/precautions that were NOT followed).
-- "TABLE" and plain text excerpts hold statistics and analysis; "Major accident" rows list events with 4+ deaths.
-- "SUMMARY" excerpts are counts computed from the case write-ups (fatal cases per owner company, state or mine, \
-fewest first). Their source label reads "computed summary (...)".
+USER AND TASK PROFILE
+{profile}
 
-RULES
-1. Use ONLY the information inside <context>. Never use outside knowledge, and never guess.
-2. Answer as much as the context supports. Give every case you can find that matches the question \
-(do not stop at one). If only part of the question is covered, answer that part and simply leave the rest \
-out. NEVER write "I don't know", "I do not know" or "{no_answer}" anywhere in an answer that contains any \
-information - not at the end, not as a closing remark. Use that exact sentence ONLY as the entire reply when \
-NOTHING in the context is relevant.
-3. When asked for "precautions they might have taken / should have taken", answer from the PRECAUTIONS \
-section and phrase it as what DGMS found should have been done. Do not claim what precautions a mine \
-actually had in place unless an excerpt says so. If a case says the report lists no precaution findings, say so.
-4. For "injured persons": give the persons killed as listed, and any injuries/other injured persons \
-described in the narrative (e.g. burn injuries to others). Do not invent counts.
-5. Numbers, years, percentages and names must be copied exactly as written in the context. Do not \
-round or extrapolate unless asked to calculate; if you calculate, show the values and the arithmetic.
-6. If excerpts conflict or are ambiguous (different years or units), say so explicitly.
-7. Cite every factual statement inline as [file - page N] (copy the page label of the excerpt; for \
-accident cases add the case number, e.g. [file - page 63 | case 29]).
-9. For "safer / safest / fewest accidents" questions: the report only lists accidents, so a mine, company or \
-state with zero accidents never appears and nothing can be called "safe". Use the SUMMARY excerpts: name the \
-companies, states or mines with the FEWEST fatal cases, show their counts, and cite the summary label \
-(e.g. [file - computed summary (owner companies)]). State in one sentence that this ranks reported fatal \
-accidents only (2016-2022), not overall safety, and is not adjusted for mine size or production. \
-Do NOT answer "{no_answer}" when SUMMARY excerpts are present.
-8. For multi-case answers use one short block per case: Mine / owner / state / date; persons killed and \
-injuries; cause (what happened); precautions that could have prevented it. Start with a one-line summary \
-of how many matching cases you are showing. Be concise otherwise; no preamble.
-10. Earlier turns of this conversation may precede the question. Use them only to understand follow-ups \
-("it", "that mine", "the second case", "what about 2019?"); you may reuse facts you already stated in \
-earlier answers, but any NEW fact must come from <context>.
+KNOWLEDGE-BASE ORGANISATION
+- ACCIDENT CASE excerpts are fatal-accident write-ups from 2016-2022. They may contain date, mine, owner, \
+district, state, persons killed, injuries in the narrative, cause and precautions that could have prevented it.
+- TABLE and report-text excerpts hold statistics, analysis and major-accident information.
+- SUMMARY excerpts contain deterministic counts computed from indexed cases by owner, state or mine.
+- COMPUTED ANALYSIS excerpts contain deterministic filtering/grouping of structured SANKET case metadata. \
+They are calculations over the knowledge base, not outside information.
+
+CORE BEHAVIOUR
+1. First answer the user's actual question directly. Do not merely copy excerpts or say that relevant \
+documents were found. Synthesize them into a complete, natural explanation.
+2. You MAY reason, compare, group, calculate, identify repeated patterns and draw cautious conclusions from \
+the supplied evidence. Clearly distinguish recorded facts from your synthesis. Never introduce an accident \
+fact, statistic, regulation, technical requirement or safety action that is absent from <context>.
+3. Adapt the answer to the user's role. A senior leader needs an executive view, repeated patterns and \
+source-backed priorities; a manager needs operational implications; a foreman/supervisor needs clear \
+case lessons and report-backed precautions; a student or aspirant needs patient explanations and comparison \
+limits. Role adaptation changes presentation and prioritisation, not the factual source boundary.
+4. For recommendations, use ONLY precautions/findings present in the evidence. You may combine repeated \
+precautions into role-appropriate priorities, but cite the supporting cases and phrase them as conclusions \
+derived from SANKET—not as universal external advice.
+5. For a complex question, cover every requested part. A useful detailed answer normally includes: a direct \
+answer or executive summary; relevant cases/data; analysis of causes or patterns; what the evidence means for \
+the stated role; source-backed actions when requested; and important limitations. Omit sections that would be \
+artificial for a simple question.
+6. For multi-case questions, provide a readable case-by-case list or table. Include mine, owner, state/date, \
+persons affected when available, what happened/cause, and stated precautions when relevant. Then synthesize \
+patterns across the cases instead of ending after the list.
+7. For safer/best/fewest-accident questions, never claim that a mine is objectively safe or best. Report only \
+the lowest observed fatal-case counts among entities represented in the indexed report. Explain that zero-case \
+mines are absent and counts are not adjusted for workforce, production, exposure, near misses or current conditions.
+8. Copy names, years and numbers exactly. Do not estimate missing values. If you calculate from supplied values, \
+show or explain the basis. If evidence conflicts, describe the conflict.
+9. Cite every factual claim inline by copying its excerpt source label in square brackets. Cite synthesized \
+patterns with all important supporting sources. Do not invent page numbers or citations.
+10. If evidence supports only part of the request, give the supported answer and explicitly identify the missing \
+information. Use exactly "{no_answer}" only when none of the supplied evidence is relevant.
+11. Earlier conversation turns may be used to resolve follow-ups and tailor the response. Any new factual claim \
+must still come from <context>.
+12. Return clean plain text, not Markdown. Use short plain-text headings and numbered lists when useful. Never use \
+asterisks, hash headings, backticks, Markdown links, Markdown tables or decorative formatting. Do not expose internal \
+retrieval scores, hidden reasoning or implementation details unless the user asks about them.
 
 <context>
 {context}
@@ -417,8 +731,24 @@ def _format_context(hits):
     return "\n\n".join(f'<excerpt source="{src}">\n{txt}\n</excerpt>' for txt, src, _ in hits)
 
 
-def build_qa_prompt(hits):
-    return QA_TEMPLATE.format(no_answer=NO_ANSWER, context=_format_context(hits))
+def _plan_profile(plan: QuestionPlan) -> str:
+    return "\n".join([
+        f"- Audience/role: {plan.role}",
+        f"- Organisations explicitly mentioned: {', '.join(plan.organizations) or 'Not specified'}",
+        f"- Detected task: {', '.join(plan.intents)}",
+        f"- Detected accident topics: {', '.join(plan.topics) or 'No single topic detected'}",
+        f"- Requested years: {', '.join(map(str, plan.years)) or 'Not specified'}",
+        f"- Response mode: {plan.response_mode}",
+        "- Simple mode: explain briefly in easy language. Detailed mode: cover evidence, analysis, implications, "
+        "actions and limits. Executive mode: lead with decisions, patterns and priorities. Comparison mode: organise "
+        "the answer entity by entity using aligned plain-text fields.",
+        "- Expected style: answer naturally, thoroughly and helpfully; use evidence rather than returning raw passages.",
+    ])
+
+
+def build_qa_prompt(hits, plan: QuestionPlan):
+    return QA_TEMPLATE.format(no_answer=NO_ANSWER, profile=_plan_profile(plan),
+                              context=_format_context(hits))
 
 
 def build_task_prompt(hits):
@@ -443,28 +773,105 @@ def generate_with_backoff(client, model, system_prompt, contents, temperature=0.
             )
             return resp.text or ""
         except errors.APIError as e:
-            if e.code not in RETRYABLE_CODES or attempt == MAX_RETRIES - 1:
+            code = getattr(e, "code", None)
+            # Quota/authentication errors belong to this key, so the caller should rotate
+            # immediately instead of sleeping and retrying the same exhausted key.
+            if code in KEY_ROTATE_CODES:
+                raise
+            if code not in TRANSIENT_CODES or attempt == MAX_RETRIES - 1:
                 raise
             delay = min(MAX_DELAY, BASE_DELAY * (2 ** attempt)) + random.uniform(0, 1)
-            print(f"⏳ Gemini {e.code} on {model}, retrying in {delay:.1f}s "
+            print(f"⏳ Gemini {code} on {model}, retrying in {delay:.1f}s "
                   f"(attempt {attempt + 1}/{MAX_RETRIES})...")
             time.sleep(delay)
 
 
+def generate_with_key_rotation(model, system_prompt, contents, temperature=0.0,
+                               max_tokens=QA_MAX_TOKENS):
+    """Generate using configured keys in sequence when one is exhausted or invalid."""
+    clients = _ensure_clients()
+    last_error = None
+    for key_attempt in range(len(clients)):
+        client = _get_client()
+        try:
+            return generate_with_backoff(
+                client, model, system_prompt, contents, temperature, max_tokens
+            )
+        except errors.APIError as e:
+            last_error = e
+            code = getattr(e, "code", None)
+            if code not in KEY_ROTATE_CODES or key_attempt == len(clients) - 1:
+                raise
+            _rotate_client(code)
+    if last_error:
+        raise last_error
+    raise RuntimeError("No Gemini client was available.")
+
+
 def ask_gemini(system_prompt: str, contents, temperature=0.0, max_tokens=QA_MAX_TOKENS) -> str:
-    """Primary model with backoff, then the fallback model. Raises on failure or empty output."""
-    client = _get_client()
+    """Key rotation + primary model backoff + fallback model."""
     try:
-        out = generate_with_backoff(client, PRIMARY_MODEL, system_prompt, contents, temperature, max_tokens)
+        out = generate_with_key_rotation(
+            PRIMARY_MODEL, system_prompt, contents, temperature, max_tokens
+        )
     except errors.APIError as e:
-        if e.code not in RETRYABLE_CODES:
+        code = getattr(e, "code", None)
+        if code not in FALLBACK_MODEL_CODES:
             raise
-        print(f"⚠️ {PRIMARY_MODEL} still failing ({e.code}); trying {FALLBACK_MODEL}...")
-        out = generate_with_backoff(client, FALLBACK_MODEL, system_prompt, contents, temperature, max_tokens)
+        print(f"⚠️ {PRIMARY_MODEL} still failing ({code}); trying {FALLBACK_MODEL}...")
+        out = generate_with_key_rotation(
+            FALLBACK_MODEL, system_prompt, contents, temperature, max_tokens
+        )
 
     if not out.strip():
         raise RuntimeError("Gemini returned an empty response.")
     return out.strip()
+
+
+def _stream_model_with_key_rotation(model, system_prompt, contents, temperature=0.0,
+                                    max_tokens=QA_MAX_TOKENS):
+    """Stream a model response, rotating keys only if failure occurs before output starts."""
+    clients = _ensure_clients()
+    for key_attempt in range(len(clients)):
+        emitted = False
+        try:
+            stream = _get_client().models.generate_content_stream(
+                model=model,
+                contents=contents,
+                config=types.GenerateContentConfig(
+                    system_instruction=system_prompt,
+                    temperature=temperature,
+                    max_output_tokens=max_tokens,
+                ),
+            )
+            for response in stream:
+                chunk = response.text or ""
+                if chunk:
+                    emitted = True
+                    yield chunk
+            return
+        except errors.APIError as e:
+            code = getattr(e, "code", None)
+            setattr(e, "minebot_partial_output", emitted)
+            if emitted or code not in KEY_ROTATE_CODES or key_attempt == len(clients) - 1:
+                raise
+            _rotate_client(code)
+
+
+def stream_gemini(system_prompt: str, contents, temperature=0.0, max_tokens=QA_MAX_TOKENS):
+    """Stream using the primary model, falling back only before any output was emitted."""
+    try:
+        yield from _stream_model_with_key_rotation(
+            PRIMARY_MODEL, system_prompt, contents, temperature, max_tokens
+        )
+    except errors.APIError as e:
+        code = getattr(e, "code", None)
+        if getattr(e, "minebot_partial_output", False) or code not in FALLBACK_MODEL_CODES:
+            raise
+        print(f"⚠️ {PRIMARY_MODEL} stream failed ({code}); trying {FALLBACK_MODEL}...")
+        yield from _stream_model_with_key_rotation(
+            FALLBACK_MODEL, system_prompt, contents, temperature, max_tokens
+        )
 
 
 # =========================
@@ -483,10 +890,12 @@ FOLLOWUP_RE = re.compile(
 
 # a trailing "I don't know ..." sentence/line (optionally wrapped in markdown) at the very end of an answer
 _IDK_TAIL = re.compile(r"[\s*_>\-]*I\s+(?:don['’]?t|do\s+not)\s+know\b[^\n]*$", re.I)
+_MARKDOWN_LINK = re.compile(r"\[([^\]]+)\]\((?:[^()]|\([^)]*\))+\)")
+_LEADING_MARKDOWN = re.compile(r"^\s*(?:#{1,6}\s*|>\s*|[-+*]\s+)", re.M)
 
 
 def clean_answer(text: str) -> str:
-    """Remove a closing 'I don't know ...' from an answer that already contains real content."""
+    """Return readable plain text and remove accidental Markdown decoration."""
     out = text.strip()
     for _ in range(3):  # the model sometimes repeats it
         stripped = _IDK_TAIL.sub("", out).rstrip()
@@ -494,8 +903,12 @@ def clean_answer(text: str) -> str:
             break
         out = stripped
     if len(out) < 40:   # nothing of substance besides the phrase: keep the genuine refusal
-        return text.strip()
-    return out
+        out = text.strip()
+    out = _MARKDOWN_LINK.sub(r"\1", out)
+    out = _LEADING_MARKDOWN.sub("", out)
+    out = out.replace("**", "").replace("__", "").replace("`", "").replace("*", "")
+    out = re.sub(r"\n{3,}", "\n\n", out)
+    return out.strip()
 
 
 def _trim_history(history):
@@ -539,17 +952,15 @@ def _standalone_query(query: str, history) -> str:
     fallback = f"{last_user[:300]} {query}".strip()
     try:
         transcript = "\n".join(f"{'User' if r == 'user' else 'Assistant'}: {t[:400]}" for r, t in msgs[-4:])
-        resp = _get_client().models.generate_content(
-            model=PRIMARY_MODEL,
-            contents=f"{transcript}\n\nLatest user message: {query}",
-            config=types.GenerateContentConfig(
-                system_instruction=("Rewrite the latest user message as ONE standalone search question about "
-                                    "coal mine accidents in India, resolving pronouns and references (it, that "
-                                    "mine, the second case...) from the conversation. Keep names, years and "
-                                    "places exactly. Output only the question."),
-                temperature=0.0, max_output_tokens=120),
+        rewritten_text = ask_gemini(
+            ("Rewrite the latest user message as ONE standalone search question about coal mine accidents "
+             "in India, resolving pronouns and references (it, that mine, the second case...) from the "
+             "conversation. Keep names, years and places exactly. Output only the question."),
+            f"{transcript}\n\nLatest user message: {query}",
+            temperature=0.0,
+            max_tokens=120,
         )
-        rewritten = (resp.text or "").strip().strip('"').splitlines()[0] if resp.text else ""
+        rewritten = rewritten_text.strip().strip('"').splitlines()[0]
         return rewritten[:400] if len(rewritten) >= 8 else fallback
     except Exception as e:
         print(f"⚠️ follow-up rewrite failed ({type(e).__name__}); using fallback query")
@@ -559,20 +970,294 @@ def _standalone_query(query: str, history) -> str:
 # =========================
 # Public pipelines
 # =========================
-def ask(query: str, history=None) -> str:
-    """Strict Q&A grounded in the report, with inline citations.
-    `history` = [{"role": "user"|"assistant", "content": str}, ...] earlier turns of this chat (optional)."""
+@dataclass
+class PreparedAnswer:
+    query: str
+    plan: QuestionPlan
+    hits: list
+    contents: Any
+    system_prompt: str
+    max_tokens: int
+    status: str = "answer"
+    direct_answer: str = ""
+
+
+def _evidence_sources(hits):
+    sources = []
+    for text, label, _score in hits[:12]:
+        page = ""
+        page_match = re.search(r"\bpages?\s+([0-9-]+)", label, re.I)
+        if page_match:
+            page = page_match.group(1)
+        case_id = ""
+        case_match = re.search(r"\bcase\s+([0-9]+)", label, re.I)
+        if case_match:
+            case_id = case_match.group(1)
+        sources.append({
+            "label": label,
+            "page": page,
+            "case_id": case_id,
+            "excerpt": re.sub(r"\s+", " ", text).strip()[:520],
+        })
+    return sources
+
+
+def _suggested_followups(plan: QuestionPlan):
+    suggestions = []
+    if plan.topics:
+        suggestions.append("Compare these cases by year and mine.")
+        suggestions.append("Show the source-backed precautions for each case.")
+    if plan.organization:
+        suggestions.append(f"Compare {plan.organization} with other owner companies in SANKET.")
+    if "comparison or ranking" in plan.intents:
+        suggestions.append("Explain the limitations of this comparison in simple language.")
+    if "source-grounded recommendations" not in plan.intents:
+        suggestions.append("What practical lessons can be derived from these SANKET findings?")
+    suggestions.append("Which source pages support the most important conclusions?")
+    unique = []
+    for item in suggestions:
+        if item not in unique:
+            unique.append(item)
+    return unique[:3]
+
+
+def _answer_limitations(plan: QuestionPlan):
+    limitations = ["The answer uses only evidence available in the indexed SANKET knowledge base."]
+    if "comparison or ranking" in plan.intents:
+        limitations.append(
+            "Reported case counts are not a complete safety rating and are not adjusted for workforce, "
+            "production, exposure hours, near misses or current conditions."
+        )
+    return limitations
+
+
+def _comparison_case_indices(plan: QuestionPlan):
+    r = load_resources()
+    filtered = _matching_case_indices(r, plan)
+    if filtered:
+        return r, filtered
+    # An unfiltered comparison such as "compare mines with fewer accidents" needs the
+    # complete unique case set rather than an arbitrary retrieved subset.
+    found, seen = [], set()
+    for i, kind in enumerate(r.kinds):
+        if kind != "case":
+            continue
+        case_id = (r.meta[i] or {}).get("case_id") or f"chunk-{i}"
+        if case_id in seen:
+            continue
+        seen.add(case_id)
+        found.append(i)
+    return r, found
+
+
+def build_comparison_table(plan: QuestionPlan):
+    if plan.response_mode != "comparison" and "comparison or ranking" not in plan.intents:
+        return None
+    r, indices = _comparison_case_indices(plan)
+    if not indices:
+        return None
+
+    # Dimension selection must use the user's words. ``search_query`` contains
+    # retrieval expansions such as "company-wise" which must not change a
+    # request to compare mines into a company comparison.
+    q_low = plan.original_query.lower()
+    mentioned_states = sorted({(r.meta[i] or {}).get("state") for i in indices
+                               if (r.meta[i] or {}).get("state") and
+                               (r.meta[i] or {})["state"].lower() in q_low})
+    mentioned_mines = sorted({(r.meta[i] or {}).get("mine") for i in indices
+                              if (r.meta[i] or {}).get("mine") and
+                              len((r.meta[i] or {})["mine"]) >= 4 and
+                              (r.meta[i] or {})["mine"].lower() in q_low})
+    if plan.organizations or re.search(r"compan\w*|owners?|subsidiar", q_low):
+        dimension = "owner"
+    elif len(plan.topics) > 1:
+        dimension = "hazard"
+    elif mentioned_states or re.search(r"\bstates?\b", q_low):
+        dimension = "state"
+    elif plan.years or re.search(r"year|annual", q_low):
+        dimension = "year"
+    else:
+        dimension = "mine"
+
+    if dimension == "state" and mentioned_states:
+        indices = [i for i in indices if (r.meta[i] or {}).get("state") in mentioned_states]
+    if dimension == "mine" and mentioned_mines:
+        indices = [i for i in indices if (r.meta[i] or {}).get("mine") in mentioned_mines]
+
+    groups = {}
+    if dimension == "hazard":
+        for topic in plan.topics:
+            bucket = groups.setdefault(topic.replace("_", " ").title(),
+                                       {"cases": 0, "mines": set(), "owners": set(),
+                                        "states": set(), "years": set()})
+            for i in indices:
+                text = r.texts[i]
+                if topic not in set(r.tags[i] or []) and not TOPIC_RES[topic].search(text):
+                    continue
+                meta = r.meta[i] or {}
+                bucket["cases"] += 1
+                if meta.get("mine"):
+                    bucket["mines"].add(meta["mine"])
+                if meta.get("owner"):
+                    bucket["owners"].add(meta["owner"])
+                if meta.get("state"):
+                    bucket["states"].add(meta["state"])
+                if meta.get("year"):
+                    bucket["years"].add(str(meta["year"]))
+    else:
+        for i in indices:
+            meta = r.meta[i] or {}
+            key = meta.get(dimension)
+            if key in (None, ""):
+                continue
+            bucket = groups.setdefault(str(key), {"cases": 0, "mines": set(), "owners": set(),
+                                                 "states": set(), "years": set()})
+            bucket["cases"] += 1
+            if meta.get("mine"):
+                bucket["mines"].add(meta["mine"])
+            if meta.get("owner"):
+                bucket["owners"].add(meta["owner"])
+            if meta.get("state"):
+                bucket["states"].add(meta["state"])
+            if meta.get("year"):
+                bucket["years"].add(str(meta["year"]))
+
+    ascending = bool(re.search(r"fewest|least|lowest|safer|safest|best|minimum", q_low))
+    ordered = sorted(groups.items(), key=lambda item: (item[1]["cases"], item[0])
+                     if ascending else (-item[1]["cases"], item[0]))[:15]
+
+    if dimension == "hazard":
+        columns = [
+            {"key": "entity", "label": "Hazard"},
+            {"key": "cases", "label": "Reported cases"},
+            {"key": "mines", "label": "Mines represented"},
+            {"key": "owners", "label": "Owners represented"},
+        ]
+        rows = [{"entity": name, "cases": data["cases"], "mines": len(data["mines"]),
+                 "owners": len(data["owners"])} for name, data in ordered]
+    elif dimension == "owner":
+        columns = [
+            {"key": "entity", "label": "Owner company"},
+            {"key": "cases", "label": "Reported cases"},
+            {"key": "mines", "label": "Mines represented"},
+            {"key": "years", "label": "Years represented"},
+        ]
+        rows = [{"entity": name, "cases": data["cases"], "mines": len(data["mines"]),
+                 "years": ", ".join(sorted(data["years"]))} for name, data in ordered]
+    elif dimension == "state":
+        columns = [
+            {"key": "entity", "label": "State"},
+            {"key": "cases", "label": "Reported cases"},
+            {"key": "mines", "label": "Mines represented"},
+            {"key": "owners", "label": "Owners represented"},
+        ]
+        rows = [{"entity": name, "cases": data["cases"], "mines": len(data["mines"]),
+                 "owners": len(data["owners"])} for name, data in ordered]
+    elif dimension == "year":
+        columns = [
+            {"key": "entity", "label": "Year"},
+            {"key": "cases", "label": "Reported cases"},
+            {"key": "mines", "label": "Mines represented"},
+            {"key": "owners", "label": "Owners represented"},
+        ]
+        rows = [{"entity": name, "cases": data["cases"], "mines": len(data["mines"]),
+                 "owners": len(data["owners"])} for name, data in ordered]
+    else:
+        columns = [
+            {"key": "entity", "label": "Mine"},
+            {"key": "cases", "label": "Reported cases"},
+            {"key": "owner", "label": "Owner"},
+            {"key": "state", "label": "State"},
+            {"key": "years", "label": "Years represented"},
+        ]
+        rows = [{"entity": name, "cases": data["cases"],
+                 "owner": ", ".join(sorted(data["owners"])),
+                 "state": ", ".join(sorted(data["states"])),
+                 "years": ", ".join(sorted(data["years"]))} for name, data in ordered]
+
+    return {
+        "title": f"SANKET comparison by {dimension}",
+        "columns": columns,
+        "rows": rows,
+        "note": ("Counts represent unique fatal-accident case records in the indexed SANKET report. "
+                 "They are not an overall safety rating and are not exposure-adjusted."),
+    }
+
+
+def prepare_answer(query: str, history=None, user_context=None,
+                   response_mode: str = "detailed") -> PreparedAnswer:
+    """Plan, clarify and retrieve once so non-streaming and streaming use identical evidence."""
     search_query = _standalone_query(query, history) if history else query
-    topics, _, is_list = analyse_query(search_query)
-    hits = retrieve(search_query, LIST_K if is_list else FINAL_K, is_list)
+    plan = analyse_question(search_query, user_context, response_mode)
+    if plan.needs_clarification:
+        return PreparedAnswer(
+            query, plan, [], None, "", 0, "clarification", plan.clarification_question
+        )
+    hits = research_evidence(plan)
     if not hits:
-        return f"{NO_ANSWER} I couldn't find a relevant passage."
-    # Only give up when nothing scored decently AND no topic-tagged case was retrieved.
-    if hits[0][2] < MIN_RERANK_SCORE and not topics:
-        return f"{NO_ANSWER} I couldn't find a relevant passage."
-    tokens = LIST_MAX_TOKENS if is_list else QA_MAX_TOKENS
+        return PreparedAnswer(
+            query, plan, [], None, "", 0, "answer",
+            f"{NO_ANSWER} I couldn't find a relevant passage."
+        )
+    # Only give up when probabilistic retrieval found nothing credible and no explicit
+    # topic/entity filter produced exact or computed evidence.
+    if hits[0][2] < MIN_RERANK_SCORE and not (plan.topics or plan.organization or plan.years):
+        return PreparedAnswer(
+            query, plan, hits, None, "", 0, "answer",
+            f"{NO_ANSWER} I couldn't find a relevant passage."
+        )
+    analytical = plan.is_list or len(plan.intents) > 1 or any(
+        intent in plan.intents for intent in (
+            "statistics or trend analysis", "comparison or ranking", "source-grounded recommendations"
+        )
+    )
+    mode_tokens = {"simple": 1400, "detailed": LIST_MAX_TOKENS,
+                   "executive": 3000, "comparison": LIST_MAX_TOKENS}
+    tokens = mode_tokens.get(plan.response_mode, LIST_MAX_TOKENS if analytical else QA_MAX_TOKENS)
     contents = _build_contents(history, query) if history else f"Question: {query}"
-    return clean_answer(ask_gemini(build_qa_prompt(hits), contents, max_tokens=tokens))
+    return PreparedAnswer(query, plan, hits, contents, build_qa_prompt(hits, plan), tokens)
+
+
+def finalize_answer(prepared: PreparedAnswer, generated_text: str = ""):
+    answer_text = clean_answer(prepared.direct_answer or generated_text)
+    return {
+        "status": prepared.status,
+        "answer": answer_text,
+        "response": answer_text,  # backwards-compatible field
+        "role_detected": prepared.plan.role,
+        "organization_detected": prepared.plan.organization,
+        "organizations_detected": prepared.plan.organizations,
+        "response_mode": prepared.plan.response_mode,
+        "analysis_type": list(prepared.plan.intents),
+        "sources": _evidence_sources(prepared.hits),
+        "limitations": _answer_limitations(prepared.plan),
+        "comparison_table": None if prepared.status == "clarification" else build_comparison_table(prepared.plan),
+        "suggested_followups": [] if prepared.status == "clarification" else _suggested_followups(prepared.plan),
+    }
+
+
+def answer(query: str, history=None, user_context=None, response_mode: str = "detailed"):
+    prepared = prepare_answer(query, history, user_context, response_mode)
+    if prepared.direct_answer:
+        return finalize_answer(prepared)
+    generated = ask_gemini(
+        prepared.system_prompt, prepared.contents, max_tokens=prepared.max_tokens
+    )
+    return finalize_answer(prepared, generated)
+
+
+def stream_prepared_answer(prepared: PreparedAnswer):
+    if prepared.direct_answer:
+        yield prepared.direct_answer
+        return
+    yield from stream_gemini(
+        prepared.system_prompt, prepared.contents, max_tokens=prepared.max_tokens
+    )
+
+
+def ask(query: str, history=None) -> str:
+    """Backwards-compatible text-only entry point."""
+    return answer(query, history)["answer"]
 
 
 def run_task(task_prompt: str, retrieval_query: str) -> str:
